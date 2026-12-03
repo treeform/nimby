@@ -279,7 +279,7 @@ proc timeEnd() =
 
 proc writeVersion() =
   ## Print the version of Nimby.
-  print "Nimby 0.2.4"
+  print "Nimby 0.2.5"
 
 proc writeHelp() =
   ## Show the help message.
