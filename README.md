@@ -340,14 +340,14 @@ chroma 1.0.0
 
 ## Updating And Removing
 
-`update` runs git pull for a package checkout:
+`update` runs git pull for a package on a branch. It skips detached checkouts so packages pinned to commits or tags keep their revision.
 
 ```sh
-nimby update silky 2>&1 | sed -n '/^Updated package: silky$/p'
+nimby update bitty 2>&1 | sed -n '/^Updated package: bitty$/p'
 ```
 
 ```output
-Updated package: silky
+Updated package: bitty
 ```
 
 `update --all` updates both workspace and global packages. It prompts first, so

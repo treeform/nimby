@@ -295,6 +295,16 @@ suite "`nimby install` should":
     check dirExists("required")
     check branch("required") == "main"
 
+  test "resolve a dependency pinned to an earlier commit":
+    createTestPackage("dep", commits = 2)
+    let dep = testPackagesDir / "dep"
+    let pinned = cmdAt(dep, "git rev-parse HEAD~1").strip()
+    createTestPackage("root", requires = [&"file://{testPackagesDir}/dep#{pinned}"])
+    cmd(&"nimby install file://{testPackagesDir}/root")
+    check getCommit(testWorkspace / "dep") == pinned
+    check cmd("nimby update dep").contains("Skipping detached checkout: dep")
+    check getCommit(testWorkspace / "dep") == pinned
+
   test "install and lock a transitive fork discovered after a registry requirement":
     createTestPackage("zippy", branch = "fork")
     let url = &"file://{testPackagesDir}/zippy"

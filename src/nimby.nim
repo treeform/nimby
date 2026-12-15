@@ -544,12 +544,13 @@ proc cloneRepo(rawUrl, path: string, nocheckout = false, branch = "", destinatio
   let
     (_, url, fragment) = parseGitUrl(rawUrl)
     resolvedBranch = if branch != "": branch else: fragment
+    pinnedCommit = resolvedBranch.len in [40, 64] and resolvedBranch.allCharsInSet(HexDigits)
     tempPath = cloneTempPath(path)
   var gitArgs = @["clone", "--quiet"]
-  if nocheckout:
+  if nocheckout or pinnedCommit:
     gitArgs.add "--no-checkout"
   gitArgs.add ["--recurse-submodules", "--shallow-submodules", "--depth", "1"]
-  if resolvedBranch != "":
+  if resolvedBranch != "" and not pinnedCommit:
     gitArgs.add ["--branch", resolvedBranch]
   gitArgs.add [url, tempPath]
 
@@ -571,6 +572,15 @@ proc cloneRepo(rawUrl, path: string, nocheckout = false, branch = "", destinatio
     except CatchableError as second:
       removeDir(tempPath)
       raise second
+
+  if pinnedCommit:
+    try:
+      runOnce("git", ["-C", tempPath, "fetch", "--quiet", "--depth", "1", "origin", resolvedBranch])
+      runOnce("git", ["-C", tempPath, "checkout", "--quiet", "--detach", "FETCH_HEAD"])
+      runOnce("git", ["-C", tempPath, "submodule", "update", "--init", "--recursive", "--depth", "1"])
+    except CatchableError:
+      removeDir(tempPath)
+      raise
 
   try:
     moveDir(tempPath, path)
@@ -841,6 +851,9 @@ proc updatePackage(packageFilePath: string, name: string) =
   if not dirExists(packagePath):
     nimbyQuit(&"Package not found: {packagePath}")
 
+  if runOnce("git", ["-C", packagePath, "rev-parse", "--abbrev-ref", "HEAD"]) == "HEAD":
+    print &"Skipping detached checkout: {name}"
+    return
   runSafe("git", ["-C", packagePath, "pull"])
   print &"Updated package: {name}"
 
