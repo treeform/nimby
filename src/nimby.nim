@@ -537,7 +537,7 @@ proc cloneTempPath(path: string): string =
     return base
   return parent / base
 
-proc cloneRepo(rawUrl, path: string, nocheckout = false, branch = "") =
+proc cloneRepo(rawUrl, path: string, nocheckout = false, branch = "", destination = "") =
   ## Clones a repo from a url into path, optionally on a target branch.
   ## Staged in a temp dir and moved into place, so path never exists
   ## half-populated.
@@ -555,7 +555,8 @@ proc cloneRepo(rawUrl, path: string, nocheckout = false, branch = "") =
 
   removeDir(tempPath)
 
-  print &"Cloning {parseGitUrl(url).name}..."
+  let installPath = if destination.len > 0: destination else: path
+  print &"Cloning into '{installPath}'..."
 
   try:
     runOnce("git", gitArgs)
@@ -659,7 +660,7 @@ proc inspectPackage(job: Job): Candidate =
         raise newException(NimbyError, &"Unsupported package method for {name}")
       sourceUrl = entry["url"].getStr()
     path = job.stage
-    cloneRepo(sourceUrl, path, branch = fragment)
+    cloneRepo(sourceUrl, path, branch = fragment, destination = result.destination)
     result.staged = true
 
   let manifest = path / (name & ".nimble")
