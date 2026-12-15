@@ -21,7 +21,7 @@ jobs:
     container: ${{ matrix.container }}
     env:
       NIM_VERSION: '2.4.4'
-      NIMBY_VERSION: '0.2.4'
+      NIMBY_VERSION: '0.2.5'
     steps:
       - name: Install build dependencies (Linux container)
         if: matrix.container
@@ -78,21 +78,6 @@ jobs:
           chmod +x $HOME/.nimby/nim/bin/nimby
           echo "Adding Nim bin to PATH..."
           echo "$HOME/.nimby/nim/bin" >> "$GITHUB_PATH"
-
-      # The previous release bootstraps the compiler. Exercise the candidate
-      # resolver until its standalone release assets are available.
-      - uses: actions/checkout@v5
-        with:
-          path: nimby-source
-
-      - name: Build candidate Nimby with the bootstrapped compiler
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/nimby-candidate"
-          ext=""
-          if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
-          nim c -d:release -o:"$RUNNER_TEMP/nimby-candidate/nimby$ext" nimby-source/src/nimby.nim
-          echo "$RUNNER_TEMP/nimby-candidate" >> "$GITHUB_PATH"
 
       - name: Install Fidget2
         run: nimby install fidget2
