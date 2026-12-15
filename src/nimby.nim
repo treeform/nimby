@@ -1,6 +1,6 @@
 # To make Nimby easy to install, it depends only on system packages.
 import std/[os, json, times, osproc, parseopt, strutils, strformat, streams,
-  locks, deques, sets, sequtils]
+  locks, deques, sets, sequtils, tables, tempfiles]
 
 when defined(monkey):
   # Monkey mode: Randomly raise errors to test error handling and robustness.
@@ -21,7 +21,8 @@ type
 
   Job = object
     name: string  ## Package name. The identity and the directory.
-    spec: string  ## Full requirement: url, url#branch, lock line, or name.
+    spec: string
+    stage: string  ## Temporary checkout for install jobs. Empty for lock-file sync.
 
   Dependency* = object
     name*: string
@@ -38,6 +39,12 @@ type
     nimDependency*: Dependency
     dependencies*: seq[Dependency]
 
+  Candidate = object
+    package: NimbleFile
+    destination: string
+    staged: bool
+    error: string
+
 var
   verbose: bool = false
   global: bool = false
@@ -51,10 +58,8 @@ var
   retryLock: Lock
   cloneLock: Lock
 
-  # Queued, running, done. All keyed on name, never on the spec.
   jobQueue: Deque[Job]
-  jobsInProgress: HashSet[string]
-  jobsComplete: HashSet[string]
+  candidates: Table[string, Candidate]
 
   cloneCounter: int
 
@@ -448,54 +453,15 @@ proc promptYesNo(message: string, defaultYes: bool = true): bool =
   else:
     defaultYes
 
-proc fetchPackage(spec: string) {.gcsafe.}
-proc addTreeToConfig(path: string) {.gcsafe.}
+proc packageSpec(dep: Dependency): string =
+  if dep.url == "": dep.name
+  elif dep.fragment == "": dep.url
+  else: dep.url & "#" & dep.fragment
 
-proc extractPackageName(spec: string): string =
-  ## The package name a spec refers to: the directory it installs into, and
-  ## the job's identity. Mirrors the dispatch in fetchPackage.
-  if spec.endsWith(".nimble"):
-    return spec.splitFile().name
-  if spec.contains(" "):
-    return spec.split(" ")[0]
-  if isGitUrl(spec):
-    return parseGitUrl(spec).name
-  return spec
-
-proc isQueued(name: string): bool {.gcsafe.} =
-  ## Whether the queue already holds a job with this name.
-  ## Must be called with jobLock held.
-  {.gcsafe.}:
-    for job in jobQueue:
-      if job.name == name:
-        return true
-  return false
-
-proc enqueuePackage(spec: string) =
-  ## Add a package to the job queue. Ensure its package name is not already
-  ## queued, in progress, or complete.
-  withLock(jobLock):
-    let name = extractPackageName(spec)
-    if not isQueued(name) and
-        name notin jobsInProgress and
-        name notin jobsComplete:
-      jobQueue.addLast(Job(name: name, spec: spec))
-    else:
-      info &"Package already in queue: {spec} (package: {name})"
-
-proc enqueuePackage(dep: Dependency) =
-  if dep.url != "":
-    let fullUrl = if dep.fragment != "": dep.url & "#" & dep.fragment else: dep.url
-    enqueuePackage(fullUrl)
-  else:
-    enqueuePackage(dep.name)
-
-proc popPackage(): Job =
-  ## Pop a job from the job queue or return an empty job.
-  withLock(jobLock):
-    if jobQueue.len > 0:
-      result = jobQueue.popFirst()
-      jobsInProgress.incl(result.name)
+proc packageName(spec: string): string =
+  if isGitUrl(spec): parseGitUrl(spec).name
+  elif spec.endsWith(".nimble"): spec.splitFile().name
+  else: spec
 
 proc readGitHash(name: string): string =
   ## Read the Git hash of a package.
@@ -505,54 +471,20 @@ proc readGitHash(name: string): string =
       return runOnce("git", ["-C", path, "rev-parse", "HEAD"])
   return ""
 
-proc readPackageUrl(name: string): string =
-  ## Read the URL of a package.
-  let packages = getGlobalPackages()
-  for p in packages:
-    if p["name"].getStr() == name:
-      return p["url"].getStr().strip(chars = {'/'}, leading = false)
-
-proc fetchDeps(name: string) =
-  ## Fetch the dependencies of a package.
-  try:
-    for dependency in getNimbleFile(name).dependencies:
-      info &"Dependency: {dependency}"
-      enqueuePackage(dependency)
-  except NimbleFileNotFound as e:
-    let errorMessage = &"Can't fetch dependenciess for '{name}'.\n"
-    nimbyQuit(errorMessage & e.msg)
-
-proc worker(id: int) {.thread.} =
-  ## Worker thread that processes packages from the queue.
-  while true:
-    let job = popPackage()
-    if job.spec.len == 0:
-      var done: bool
-      withLock(jobLock):
-        done = (jobsInProgress.len == 0)
-      if done:
-        break
-      sleep(20)
-      continue
-
-    fetchPackage(job.spec)
-
-    withLock(jobLock):
-      jobsInProgress.excl(job.name)
-      jobsComplete.incl(job.name)
+proc includeConfigPath(config: var string, directory: string) =
+  let path = directory.replace("\\", "/")
+  let option = &"--path:\"{path}\""
+  if not config.contains(option):
+    info "Adding nim.cfg line: " & option
+    config.add(option & "\n")
 
 proc addConfigDir(path: string) =
   ## Add a directory to the nim.cfg file.
   withLock(jobLock):
-    let path = path.replace("\\", "/") # Always use Linux-style paths.
     if not fileExists(workspaceFile) or not hasMarker(readFileSafe(workspaceFile)):
       createWorkspace(getCurrentDir(), announce = false)
     var nimCfg = readFileSafe(workspaceFile)
-    if nimCfg.contains(&"--path:\"{path}\""):
-      return
-    let line = &"--path:\"{path}\"\n"
-    info &"Adding nim.cfg line: {line.strip()}"
-    nimCfg.add(line)
+    includeConfigPath(nimCfg, path)
     writeFileSafe(workspaceFile, nimCfg)
 
 proc addConfigPackage(name: string) =
@@ -583,17 +515,6 @@ proc removeConfigPackage(name: string) =
     removeConfigDir(package.installDir / package.srcDir)
   except NimbleFileNotFound as e:
     let errorMessage = &"Can't remove package '{name}' from config.\n"
-    nimbyQuit(errorMessage & e.msg)
-
-proc addTreeToConfig(path: string) =
-  ## Add the tree of a package to the nim.cfg file.
-  try:
-    let nimbleFile = getNimbleFile(path.extractFilename())
-    addConfigDir(nimbleFile.installDir / nimbleFile.srcDir)
-    for dependency in nimbleFile.dependencies:
-      enqueuePackage(dependency)
-  except NimbleFileNotFound as e:
-    let errorMessage = &"Can't add package '{path}'s tree to config.\n"
     nimbyQuit(errorMessage & e.msg)
 
 proc isCleanRepo(path: string): bool =
@@ -634,7 +555,7 @@ proc cloneRepo(rawUrl, path: string, nocheckout = false, branch = "") =
 
   removeDir(tempPath)
 
-  print &"Cloning into '{path}'..."
+  print &"Cloning {parseGitUrl(url).name}..."
 
   try:
     runOnce("git", gitArgs)
@@ -658,108 +579,187 @@ proc cloneRepo(rawUrl, path: string, nocheckout = false, branch = "") =
       raise e
     info &"Package already in place, discarded staged clone: {path}"
 
-proc fetchPackage(spec: string) =
-  ## Main recursive function to fetch a package and its dependencies.
-  if spec.endsWith(".nimble"):
-    # Package from a Nimble file.
-    let nimblePath = spec
-    if not fileExists(nimblePath):
-      nimbyQuit(&"Local .nimble file not found: {nimblePath}")
-    else:
-      info &"Using local .nimble file: {nimblePath}"
-    let
-      name = nimblePath.splitFile().name
-      packagePath = nimblePath.parentDir()
-    addConfigPackage(name)
-    for dependency in parseNimbleFile(nimblePath).dependencies:
-      enqueuePackage(dependency)
-
-  elif spec.contains(" "):
-
-    # Install a locked package.
-    let
-      parts = spec.split(" ")
-      name = parts[0]
-      packageUrl = parts[2]
-      packageGitHash = parts[3]
-      packagePath =
-        if global:
-          getGlobalPackagesDir() / name
-        else:
-          name
-
-    info &"Looking in directory: {packagePath}"
-
-    if not dirExists(packagePath):
-      # Clone the package from the URL at the given Git hash.
-      cloneRepo(packageUrl, packagePath, nocheckout = true)
-      runSafe("git", ["-C", packagePath, "fetch", "--depth", "1", "origin", packageGitHash])
-      runOnce("git", ["-C", packagePath, "checkout", packageGitHash])
-      print &"Installed package: {name}"
-    else:
-      if isCleanRepo(packagePath):
-        # Check whether the package is at the given Git hash.
-        let gitHash = readGitHash(name)
-        if gitHash != packageGitHash:
-          runSafe("git", ["-C", packagePath, "fetch", "--depth", "1", "origin", packageGitHash])
-          runOnce("git", ["-C", packagePath, "checkout", packageGitHash])
-          print &"Updated package: {name}"
-        else:
-          info &"Package {name} has the correct hash."
-      else:
-        nimbyQuit(&"Package {name} repo exists and has changes.")
-    addConfigPackage(name)
-
-  elif isGitUrl(spec):
-
-    # Install directly from git URL.
-    let (name, url, fragment) = parseGitUrl(spec)
-    let path =
+proc syncLockedPackage(spec: string) =
+  # Install a locked package.
+  let
+    parts = spec.split(" ")
+    name = parts[0]
+    packageUrl = parts[2]
+    packageGitHash = parts[3]
+    packagePath =
       if global:
         getGlobalPackagesDir() / name
       else:
         name
 
-    info &"Cloning package from URL: {url} to {path}"
+  info &"Looking in directory: {packagePath}"
 
-    if dirExists(path):
-      info &"Package already exists: {path}"
-      addTreeToConfig(path)
-    else:
-      cloneRepo(url, path, branch = fragment)
-    addConfigPackage(name)
+  if not dirExists(packagePath):
+    # Clone the package from the URL at the given Git hash.
+    cloneRepo(packageUrl, packagePath, nocheckout = true)
+    runSafe("git", ["-C", packagePath, "fetch", "--depth", "1", "origin", packageGitHash])
+    runOnce("git", ["-C", packagePath, "checkout", packageGitHash])
     print &"Installed package: {name}"
-    fetchDeps(name)
-
   else:
-
-    # Install a global or local package.
-    let package = getGlobalPackage(spec)
-    if package == nil:
-      nimbyQuit(&"Package `{spec}` not found in global packages.")
-    let
-      name = package["name"].getStr()
-      methodKind = package["method"].getStr()
-      url = package["url"].getStr()
-    info &"Package: {name} {methodKind} {url}"
-    case methodKind:
-    of "git":
-      let path =
-        if global:
-          getGlobalPackagesDir() / name
-        else:
-          name
-      info &"Cloning package: {spec} to {path}"
-      if dirExists(path):
-        info &"Package already exists: {path}"
-        addTreeToConfig(path)
+    if isCleanRepo(packagePath):
+      # Check whether the package is at the given Git hash.
+      let gitHash = readGitHash(name)
+      if gitHash != packageGitHash:
+        runSafe("git", ["-C", packagePath, "fetch", "--depth", "1", "origin", packageGitHash])
+        runOnce("git", ["-C", packagePath, "checkout", packageGitHash])
+        print &"Updated package: {name}"
       else:
-        cloneRepo(url, path)
-      addConfigPackage(name)
-      print &"Installed package: {name}"
-      fetchDeps(name)
+        info &"Package {name} has the correct hash."
     else:
-      nimbyQuit(&"Unknown method {methodKind} for fetching package {name}")
+      nimbyQuit(&"Package {name} repo exists and has changes.")
+  addConfigPackage(name)
+
+proc normalizedUrl(url: string): string =
+  result = url.strip(leading = false, chars = {'/'})
+  result.removeSuffix(".git")
+
+proc sameSource(a, b: string): bool =
+  if a == b: return true
+  if not isGitUrl(a) or not isGitUrl(b): return false
+  let left = parseGitUrl(a)
+  let right = parseGitUrl(b)
+  left.fragment == right.fragment and normalizedUrl(left.url) == normalizedUrl(right.url)
+
+proc inspectPackage(job: Job): Candidate =
+  # Clone into staging until the complete graph establishes the winning source.
+  if not isGitUrl(job.spec) and job.spec.endsWith(".nimble"):
+    if not fileExists(job.spec):
+      raise newException(NimbyError, "Local .nimble file not found: " & job.spec)
+    result.package = parseNimbleFile(job.spec)
+    result.destination = result.package.installDir
+    if result.destination.isRelativeTo(getCurrentDir()):
+      result.destination = relativePath(result.destination, getCurrentDir())
+    return
+
+  let name = job.name
+  result.destination = if global: getGlobalPackagesDir() / name else: name
+  let fromUrl = isGitUrl(job.spec)
+  let (_, url, fragment) = parseGitUrl(job.spec)
+  var path = result.destination
+  if dirExists(path):
+    if fromUrl:
+      let origin = runOnce("git", ["-C", path, "config", "--get", "remote.origin.url"])
+      if normalizedUrl(origin) != normalizedUrl(url):
+        raise newException(NimbyError, &"Existing checkout {path} has a different origin than the required Git source")
+      if fragment != "" and runOnce("git", ["-C", path, "rev-parse", "HEAD"]) !=
+          runOnce("git", ["-C", path, "rev-parse", fragment & "^{commit}"]):
+        raise newException(NimbyError, &"Existing checkout {path} does not match {fragment}")
+  else:
+    var sourceUrl = url
+    if not fromUrl:
+      let entry = getGlobalPackage(name)
+      if entry == nil:
+        raise newException(NimbyError, &"Package `{name}` not found in global packages.")
+      if entry["method"].getStr() != "git":
+        raise newException(NimbyError, &"Unsupported package method for {name}")
+      sourceUrl = entry["url"].getStr()
+    path = job.stage
+    cloneRepo(sourceUrl, path, branch = fragment)
+    result.staged = true
+
+  let manifest = path / (name & ".nimble")
+  if not fileExists(manifest):
+    raise newException(NimbleFileNotFound, "Nimble file not found: " & manifest)
+  result.package = parseNimbleFile(manifest)
+
+proc worker(id: int) {.thread.} =
+  while true:
+    var job: Job
+    withLock(jobLock):
+      if jobQueue.len == 0: return
+      job = jobQueue.popFirst()
+    if job.stage == "":
+      syncLockedPackage(job.spec)
+    else:
+      var candidate: Candidate
+      try:
+        candidate = inspectPackage(job)
+      except CatchableError as e:
+        candidate.error = e.msg
+      withLock(jobLock):
+        candidates[job.spec] = candidate
+
+proc runJobs() =
+  var threads: array[WorkerCount, Thread[int]]
+  for i in 0 ..< WorkerCount:
+    createThread(threads[i], worker, i)
+  joinThreads(threads)
+
+proc resolveInstall(roots: seq[string], staging: string) =
+  # Re-walk the reachable manifests when a package declares a more specific
+  # source. Only the final graph contributes directories and config entries.
+  var preferred: Table[string, string]
+  var previous: seq[Table[string, string]]
+  while true:
+    var wanted = roots
+    var sources: Table[string, string]
+    var selected: OrderedTable[string, string]
+    var conflict = ""
+    var index = 0
+    while index < wanted.len:
+      let requirement = wanted[index]
+      inc index
+      let name = packageName(requirement)
+      if requirement != name:
+        if name in sources and not sameSource(sources[name], requirement):
+          conflict = &"Conflicting requirements for {name}: {sources[name]} and {requirement}"
+        else:
+          sources[name] = requirement
+      if name in selected: continue
+      let spec = preferred.getOrDefault(name, requirement)
+      selected[name] = spec
+      if spec in candidates:
+        if candidates[spec].error == "":
+          for dep in candidates[spec].package.dependencies:
+            wanted.add(packageSpec(dep))
+      else:
+        let stage = staging / $(jobQueue.len + candidates.len)
+        jobQueue.addLast(Job(name: name, spec: spec, stage: stage))
+
+    if jobQueue.len > 0:
+      runJobs()
+      previous.setLen(0)
+      continue
+
+    if sources != preferred:
+      if sources in previous:
+        raise newException(NimbyError, "Dependency sources do not resolve to a consistent graph")
+      previous.add(preferred)
+      preferred = sources
+      continue
+    if conflict != "": raise newException(NimbyError, conflict)
+    for spec in selected.values:
+      if candidates[spec].error != "":
+        raise newException(NimbyError, candidates[spec].error)
+    var config = readFileSafe(workspaceFile)
+    for spec in selected.values:
+      let entry = candidates[spec]
+      includeConfigPath(config, entry.destination / entry.package.srcDir)
+    let configTemp = createTempFile(".nimby-config-", ".tmp", ".")
+    configTemp.cfile.close()
+    var moved: seq[Candidate]
+    try:
+      writeFileSafe(configTemp.path, config)
+      for spec in selected.values:
+        let entry = candidates[spec]
+        if entry.staged:
+          moveDir(entry.package.installDir, entry.destination)
+          moved.add(entry)
+      moveFile(configTemp.path, workspaceFile)
+    except CatchableError:
+      for entry in moved:
+        moveDir(entry.destination, entry.package.installDir)
+      raise
+    finally:
+      removeFile(configTemp.path)
+    for name in selected.keys:
+      print &"Installed package: {name}"
+    return
 
 proc normalizePathArgument(argument, startDir: string): string =
   ## Preserve path arguments relative to the user's original directory.
@@ -817,12 +817,16 @@ proc installPackages(arguments: seq[string]) =
     if dirExists(spec):
       nimbyQuit("Package already installed.")
 
-    enqueuePackage(spec)
-
-  var threads: array[WorkerCount, Thread[int]]
-  for i in 0 ..< WorkerCount:
-    createThread(threads[i], worker, i)
-  joinThreads(threads)
+  let parent = if global: getGlobalPackagesDir() else: "."
+  createDir(parent)
+  let staging = createTempDir(".nimby-install-", "", parent)
+  try:
+    try:
+      resolveInstall(specs, staging)
+    finally:
+      removeDir(staging)
+  except NimbyError as e:
+    nimbyQuit(e.msg)
 
   timeEnd()
   nimbyQuit(0)
@@ -911,13 +915,32 @@ proc removePackage(name: string) =
     let errorMessage = &"Can't remove package '{name}'.\n"
     nimbyQuit(errorMessage & e.msg)
 
+proc packageOrigin(package: NimbleFile, name: string): string =
+  # Lock the checkout we actually used, including forks. A local manifest
+  # can also refer to an unpacked package with no Git remote.
+  let path = package.installDir
+  if dirExists(path / ".git") or fileExists(path / ".git"):
+    let remotes = runOnce("git", ["-C", path, "remote"]).splitLines()
+    if "origin" in remotes:
+      result = runOnce("git", ["-C", path, "config", "--get", "remote.origin.url"])
+      # HTTPS remotes can embed credentials. Keep those out of lock files.
+      if result.startsWith("https://") or result.startsWith("http://"):
+        let hostStart = result.find("://") + 3
+        let pathStart = result.find('/', hostStart)
+        let userEnd = result.find('@', hostStart)
+        if userEnd >= 0 and (pathStart < 0 or userEnd < pathStart):
+          result.delete(hostStart .. userEnd)
+      return
+  let entry = getGlobalPackage(name)
+  if entry != nil: return entry["url"].getStr().strip(leading = false, chars = {'/'})
+
 proc listPackage(name: string) =
   ## List a package.
   try:
     let
       package = getNimbleFile(name)
       packageVersion = package.version
-      gitUrl = readPackageUrl(name)
+      gitUrl = packageOrigin(package, name)
       gitHash = readGitHash(name)
     print &"{name} {packageVersion} {gitUrl} {gitHash}"
   except NimbleFileNotFound:
@@ -1043,7 +1066,7 @@ proc lockPackage(name: string) =
 
       if not root:
         let
-          url = readPackageUrl(name)
+          url = packageOrigin(package, name)
           version = package.version
           gitHash = readGitHash(name)
         print &"{name} {version} {url} {gitHash}"
@@ -1103,17 +1126,16 @@ proc syncPackage(path: string) =
   if not fileExists(lockPath):
     nimbyQuit(&"Package lock file `{lockPath}` not found")
 
+  var queued: HashSet[string]
   for line in readFileSafe(lockPath).splitLines():
     let parts = line.split(" ")
     if parts.len != 4:
       continue
     info "Syncing package: " & line
-    enqueuePackage(line)
+    if not queued.containsOrIncl(parts[0]):
+      jobQueue.addLast(Job(name: parts[0], spec: line))
 
-  var threads: array[WorkerCount, Thread[int]]
-  for i in 0 ..< WorkerCount:
-    createThread(threads[i], worker, i)
-  joinThreads(threads)
+  runJobs()
 
   timeEnd()
   nimbyQuit(0)

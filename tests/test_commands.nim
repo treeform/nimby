@@ -41,7 +41,7 @@ proc setupEnvironment(installNim: bool = true) =
   removeDir(nimbyHome / "pkgs")
   putEnv("NIMBY_HOME", nimbyHome)
   if installNim:
-    cmd("nimby use 2.4.2")
+    cmd("nimby use 2.4.4")
   removeDir(testWorkspace)
   createDir(testWorkspace)
   setCurrentDir(testWorkspace)
@@ -52,7 +52,7 @@ suite "`nimby use` should":
     setupEnvironment(installNim = false)
 
   test "install nim into NIMBY_HOME":
-    cmd("nimby use 2.4.2")
+    cmd("nimby use 2.4.4")
     check fileExists(nimbyHome / "nim" / "bin" / addFileExt("nim", ExeExt))
 
   test "fail when nim is not installed":
@@ -160,7 +160,7 @@ suite "`nimby install` should":
     let spacedHome = getTempDir() / "nimby home with spaces"
     removeDir(spacedHome)
     putEnv("NIMBY_HOME", spacedHome)
-    cmd("nimby use 2.4.2")
+    cmd("nimby use 2.4.4")
     cmd("nimby install -g -V mummy")
     check dirExists(spacedHome / "pkgs" / "mummy")
     removeDir(spacedHome)
@@ -295,6 +295,34 @@ suite "`nimby install` should":
     check dirExists("required")
     check branch("required") == "main"
 
+  test "install and lock a transitive fork discovered after a registry requirement":
+    createTestPackage("zippy", branch = "fork")
+    let url = &"file://{testPackagesDir}/zippy"
+    createTestPackage("nested", requires = [url & "#fork"])
+    createTestPackage("root", requires = ["zippy", &"file://{testPackagesDir}/nested"])
+    cmd(&"nimby install file://{testPackagesDir}/root")
+    check branch("zippy") == "fork"
+    let locked = cmd("nimby lock root")
+    check locked.contains("zippy 0.1.0 " & url & " ")
+    let restored = testWorkspace / "restored"
+    createDir(restored)
+    writeFile(restored / "nimby.lock", locked)
+    cmdAt(restored, "nimby create")
+    cmdAt(restored, "nimby sync nimby.lock")
+    check getCommit(restored / "zippy") == getCommit(testWorkspace / "zippy")
+
+  test "preserve a checkout when its origin conflicts with a requirement":
+    createTestPackage("dep")
+    let url = &"file://{testPackagesDir}/dep"
+    cmd(&"nimby install {url}")
+    cmd("git -C dep remote set-url origin https://unused@example.org/dep")
+    check cmd("nimby list dep").contains("https://example.org/dep ")
+    writeFile("dep/local.txt", "keep")
+    createTestPackage("root", requires = [url])
+    check cmdFail(&"nimby install file://{testPackagesDir}/root").contains("Existing checkout")
+    check readFile("dep/local.txt") == "keep"
+    check not dirExists("root")
+
   test "clone packages with their submodules":
     createTestPackage("package")
     addSubmodule(testPackagesDir / "package", "git@github.com:treeform/nimbytestpackage.git")
@@ -424,7 +452,7 @@ suite "`nimby c` should":
     let spacedHome = getTempDir() / "nimby home with spaces"
     removeDir(spacedHome)
     putEnv("NIMBY_HOME", spacedHome)
-    cmd("nimby use 2.4.2")
+    cmd("nimby use 2.4.4")
     cmd("nimby create")
     createTestPackage("myapp")
     cmd(&"nimby install file://{testPackagesDir}/myapp")
